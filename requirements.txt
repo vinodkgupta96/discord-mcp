@@ -1,1 +1,1 @@
-mcp
+# No dependencies: discord-mcp uses only the Python standard library (Python 3.8+).

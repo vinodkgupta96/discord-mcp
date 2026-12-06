@@ -1,26 +1,38 @@
 """Minimal Discord REST client for bots (Python standard library only).
 
-Tokens: <BOT>_DISCORD_TOKEN, read from the environment or from an .env file
-(path in DISCORD_ENV_FILE, default ./.env). Several bots can share one server,
-each with its own token, e.g. SCOUT_DISCORD_TOKEN and EDITOR_DISCORD_TOKEN.
+Tokens: <BOT>_DISCORD_TOKEN, read from the environment or from an .env file:
+DISCORD_ENV_FILE if set, else ./.env (where the client starts), else .env next to this file.
+Several bots can share one server, each with its own token, e.g. SCOUT_DISCORD_TOKEN.
 
-Channel aliases (optional): a JSON file {"channels": {"newsroom": "1234..."}}
-(path in DISCORD_CHANNELS_FILE, default ./channels.json). Raw channel IDs always work.
+Channel aliases (optional): {"channels": {"newsroom": "1234..."}} in DISCORD_CHANNELS_FILE,
+else ./channels.json, else channels.json next to this file. Raw channel IDs always work.
 Tokens are never printed or returned.
 """
-import json, os, urllib.error, urllib.request
+import json
+import os
+import urllib.error
+import urllib.request
 
 API = "https://discord.com/api/v10"
 MAX_LEN = 1900  # Discord's limit is 2000 characters per message
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 class DiscordError(RuntimeError):
     pass
 
 
+def _find(var, name):
+    """Path from env var, else ./name, else name next to this file; None if none exists."""
+    for p in (os.environ.get(var), name, os.path.join(HERE, name)):
+        if p and os.path.exists(os.path.expanduser(p)):
+            return os.path.expanduser(p)
+    return None
+
+
 def _env_file():
-    vals, path = {}, os.environ.get("DISCORD_ENV_FILE", ".env")
-    if os.path.exists(path):
+    vals, path = {}, _find("DISCORD_ENV_FILE", ".env")
+    if path:
         with open(path) as f:
             for ln in f:
                 ln = ln.strip()
@@ -31,10 +43,10 @@ def _env_file():
 
 
 def _token(bot):
-    key = f"{bot.upper()}_DISCORD_TOKEN"
+    key = bot.upper() + "_DISCORD_TOKEN"
     t = os.environ.get(key) or _env_file().get(key, "")
     if not t:
-        raise DiscordError(f"No {key} in the environment or the .env file")
+        raise DiscordError("No " + key + " in the environment or a .env file (set DISCORD_ENV_FILE)")
     return t
 
 
@@ -42,30 +54,33 @@ def _call(bot, method, path, body=None):
     req = urllib.request.Request(
         API + path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": f"Bot {_token(bot)}", "Content-Type": "application/json",
-                 "User-Agent": "discord-mcp (https://github.com/vinodkgupta96/discord-mcp, 0.1)"})
+        headers={"Authorization": "Bot " + _token(bot), "Content-Type": "application/json",
+                 "User-Agent": "discord-mcp (https://github.com/vinodkgupta96/discord-mcp, 0.2)"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
-        raise DiscordError(f"Discord API error {e.code}: {e.read().decode()[:300]}")
+        raise DiscordError("Discord API error %s: %s" % (e.code, e.read().decode()[:300]))
+    except urllib.error.URLError as e:
+        raise DiscordError("Could not reach Discord: %s" % e.reason)
 
 
 def _channel_id(channel):
     channel = str(channel).lstrip("#")
     if channel.isdigit():
         return channel
-    path = os.environ.get("DISCORD_CHANNELS_FILE", "channels.json")
-    cid = json.load(open(path)).get("channels", {}).get(channel) if os.path.exists(path) else None
+    path = _find("DISCORD_CHANNELS_FILE", "channels.json")
+    cid = json.load(open(path)).get("channels", {}).get(channel) if path else None
     if not cid:
-        raise DiscordError(f"Unknown channel '{channel}': add it to {path} or pass the channel ID")
+        raise DiscordError("Unknown channel '%s': add it to channels.json (set DISCORD_CHANNELS_FILE) "
+                           "or pass the channel ID" % channel)
     return cid
 
 
 def list_channels(bot):
     out = []
     for g in _call(bot, "GET", "/users/@me/guilds"):
-        for c in _call(bot, "GET", f"/guilds/{g['id']}/channels"):
+        for c in _call(bot, "GET", "/guilds/%s/channels" % g["id"]):
             if c["type"] == 0:  # text channels
                 out.append({"server": g["name"], "channel": c["name"], "id": c["id"]})
     return out
@@ -75,12 +90,12 @@ def post(bot, channel, text):
     cid = _channel_id(channel)
     parts = [text[k:k + MAX_LEN] for k in range(0, len(text), MAX_LEN)] or [""]
     for p in parts:
-        _call(bot, "POST", f"/channels/{cid}/messages", {"content": p})
-    return f"posted {len(parts)} message(s) to {channel} as {bot}"
+        _call(bot, "POST", "/channels/%s/messages" % cid, {"content": p})
+    return "posted %d message(s) to %s as %s" % (len(parts), channel, bot)
 
 
 def read(bot, channel, limit=20):
     limit = max(1, min(int(limit), 100))
-    msgs = _call(bot, "GET", f"/channels/{_channel_id(channel)}/messages?limit={limit}")
+    msgs = _call(bot, "GET", "/channels/%s/messages?limit=%d" % (_channel_id(channel), limit))
     return [{"time": m["timestamp"][:16], "author": m["author"]["username"], "text": m["content"]}
             for m in reversed(msgs)]
